@@ -17,6 +17,7 @@
 import os
 import sys
 import time
+import math
 import glob
 import copy
 import pyshark
@@ -245,9 +246,20 @@ def process_pcap(pcap_file,bin_labels,mc_labels, max_flow_len,labelled_flows,max
         if start_time_window == -1 or timestamp > start_time_window + time_window:
             start_time_window = timestamp
 
-        pf = parse_packet(pkt,encoding_lookup,tls_fields_count,parser)
+        pf = parse_packet(pkt, encoding_lookup, tls_fields_count, parser)
+
+        if pf is None:
+            continue
+
+        if bin_labels is not None:
+            short_key = (pf.id_fwd[0], pf.id_fwd[2])
+            bin_label = bin_labels.get(short_key, 0)
+
+            if not filter_flow(bin_label, traffic_type):
+                continue
 
         store_packet(pf, temp_dict, start_time_window, max_flow_len)
+
         if max_flows > 0 and len(temp_dict) >= max_flows:
             break
 
@@ -328,13 +340,13 @@ def apply_labels(flows, labelled_flows, bin_labels, mc_labels, traffic_label, tr
                 flow['label'] = mc_labels['benign']
                 flow['label_string'] = 'benign'
             else:
-                flow['label'] = mc_labels.get(traffic_label,np.array([0.,1.]))  # assign the correct attack label]
-                flow['label_string'] = traffic_label if traffic_label in mc_labels.keys() else list(mc_labels)[1]
+                if traffic_label not in mc_labels or traffic_label == 'benign':
+                    raise ValueError(f"Unrecognised attack class: {traffic_label}")
 
-            if traffic_type == 'ddos' and bin_label == 0:
-                continue
+                flow['label'] = mc_labels[traffic_label]
+                flow['label_string'] = traffic_label
 
-            if traffic_type == 'benign' and bin_label > 0:
+            if not filter_flow(bin_label, traffic_type):
                 continue
 
         for flow_key, packet_list in flow.items():
@@ -488,7 +500,6 @@ def main(argv):
 
     help_string = 'Usage[0]: python3 lucx_network_traffic_parser.py --dataset_type <dataset_name> --dataset_folder <folder path>  --packets_per_flow <n> --time_window <t>\n' \
                   'Usage[1]: python3 lucx_network_traffic_parser.py --preprocess_folder <folder path> --multiclass <0|1|2> [--flatten] [--binary]\n'
-    manager = Manager()
 
     parser = argparse.ArgumentParser(
         description='Dataset parser',
@@ -504,9 +515,9 @@ def main(argv):
                         help='Folder with preprocessed data')
     parser.add_argument('--preprocess_file', nargs='+', type=str,
                         help='File with preprocessed data')
-    parser.add_argument('-t', '--dataset_type', nargs='?', type=str,
-                        help='Type of the dataset. Available options are: DOS2017, DOS2018, DOS2019')
-    parser.add_argument('-n', '--packets_per_flow', nargs='?', type=int, default=MAX_FLOW_LEN,
+    parser.add_argument('-t', '--dataset_type', type=str, choices=list(DDOS_ATTACK_SPECS.keys()),
+                        help='Type of the dataset')
+    parser.add_argument('-n', '--packets_per_flow', type=int, default=MAX_FLOW_LEN,
                         help='Maximum number of packets in a sample')
     parser.add_argument('-s', '--samples', default=float('inf'), type=int,
                         help='Number of training samples in the reduced output')
@@ -515,21 +526,37 @@ def main(argv):
 
     
 
-    parser.add_argument('-w', '--time_window', nargs='?', type=float, default=TIME_WINDOW,
+    parser.add_argument('-w', '--time_window', type=float, default=TIME_WINDOW,
                         help='Length of the time window')
 
     parser.add_argument('--dont_normalize', help='Normalize the dataset', action='store_true')
     parser.add_argument('--flatten', help='Flatten the input arrays', action='store_true')
-    parser.add_argument('-mc', '--multiclass', default=0, type=int,
+    parser.add_argument('-mc', '--multiclass', default=0, type=int, choices=[0, 1, 2],
                         help='0=binary, 1=integer multiclass, 2=one-hot encoding multiclass')
-    parser.add_argument('--parser', default='pyshark', nargs='?', type=str,
-                        help='Pcap parser (scapy, pyshark)')
+    parser.add_argument('--parser', default='pyshark', choices=['pyshark'],
+                        help='PCAP parser')
     
-    parser.add_argument('--no_split', help='Do not split the dataset', action='store_true')
+    split_options = parser.add_mutually_exclusive_group()
+    split_options.add_argument('--split', choices=['train-val-test', 'train-val', 'full'],
+                               default='train-val-test', help='Dataset splitting strategy')
+    split_options.add_argument('--no_split', dest='split', action='store_const', const='full',
+                               help='Alias for --split full')
     parser.add_argument('--binary', help='Binary labels', action='store_true')
     parser.add_argument('--enable_tls', help='Extract TLS features', action='store_true')
 
     args = parser.parse_args()
+
+    if args.packets_per_flow <= 0:
+        parser.error("--packets_per_flow must be positive")
+    if not math.isfinite(args.time_window) or args.time_window <= 0:
+        parser.error("--time_window must be finite and positive")
+    if args.max_flows < 0:
+        parser.error("--max_flows cannot be negative")
+    if args.samples <= 0:
+        parser.error("--samples must be positive")
+    if args.dataset_folder is not None and args.dataset_type is None:
+        parser.error("--dataset_folder requires --dataset_type")
+
     time_window = args.time_window
     max_flow_len = args.packets_per_flow
     traffic_type = args.traffic_type
@@ -537,6 +564,7 @@ def main(argv):
     parser = args.parser
 
     if args.dataset_folder is not None and args.dataset_type is not None:
+        manager = Manager()
         process_list = []
         flows_list = []
 
@@ -550,31 +578,37 @@ def main(argv):
         filelist = glob.glob(args.dataset_folder[0]+ '/*.pcap')
 
         start_time = time.time()
+        processed_files = []
+
         for file in filelist:
             try:
                 flows = manager.list()
-                p = Process(target=process_pcap,args=(file,in_labels,mc_labels, max_flow_len,flows,args.max_flows, args.enable_tls, traffic_type,time_window,parser))
+                p = Process(target=process_pcap, args=(file, in_labels, mc_labels, max_flow_len,flows, args.max_flows, args.enable_tls, traffic_type, time_window, parser))
                 process_list.append(p)
                 flows_list.append(flows)
-            except FileNotFoundError as e:
+                processed_files.append(file)
+
+            except FileNotFoundError:
                 continue
 
         for p in process_list:
             p.start()
 
-        for p in process_list:
+        np.seterr(divide='ignore', invalid='ignore')
+        preprocessed_flows = []
+
+        for p, flows, file in zip(process_list, flows_list, processed_files):
             p.join()
 
-        np.seterr(divide='ignore', invalid='ignore')
-        try:
-            preprocessed_flows = list(flows_list[0])
-        except:
-            print ("ERROR: No traffic flows. \nPlease check that the dataset folder name (" + args.dataset_folder[0] + ") is correct and \nthe folder contains the traffic traces in pcap format (the pcap extension is mandatory)")
-            exit(1)
+            if p.exitcode != 0:
+                print(f"WARNING: Failed to process {file}. Skipping.")
+                continue
 
-        #concatenation of the features
-        for results in flows_list[1:]:
-            preprocessed_flows = preprocessed_flows + list(results)
+            preprocessed_flows.extend(list(flows))
+
+        if not preprocessed_flows:
+            print("ERROR: No traffic flows extracted successfully.")
+            exit(1)
 
         process_time = time.time()-start_time
 
@@ -655,85 +689,70 @@ def main(argv):
         # multiclass one-hot encoding does not require any transformation
         preprocessed_flows, labels = set_labels(preprocessed_flows, args.multiclass, 'BINARY' if args.binary == True else dataset_id)
         
-        # Full version of the dataset (no train/test/val split and no shuffling)
+        # Full version of the dataset (no balancing, splitting or shuffling)
         X_full, y_full, _ = dataset_to_list_of_fragments(preprocessed_flows)
+        datasets = {'full': (X_full, y_full)}
 
-        preprocessed_flows, fragment_counters = balance_dataset(preprocessed_flows,labels,args.samples)
-        total_flows,total_samples,_,_ = count_flows(preprocessed_flows, labels)
+        if not X_full:
+            raise ValueError("Empty dataset!")
 
-        if total_flows == 0:
-            print("Empty dataset!")
-            exit()
+        if args.split != 'full':
+            preprocessed_flows, _ = balance_dataset(preprocessed_flows, labels, args.samples)
+            total_flows, total_samples, _, fragment_counters = count_flows(preprocessed_flows, labels)
 
-        preprocessed_train, preprocessed_test = train_test_split(preprocessed_flows,labels, train_size=TRAIN_SIZE, shuffle=True)
-        preprocessed_train, preprocessed_val = train_test_split(preprocessed_train, labels, train_size=TRAIN_SIZE, shuffle=True)
+            preprocessed_train = preprocessed_flows
+            if args.split == 'train-val-test':
+                preprocessed_train, preprocessed_test = train_test_split(
+                    preprocessed_train, labels, train_size=TRAIN_SIZE, shuffle=True
+                )
 
-        X_train, y_train, _ = dataset_to_list_of_fragments(preprocessed_train)
-        X_val, y_val, _ = dataset_to_list_of_fragments(preprocessed_val)
-        X_test, y_test, _ = dataset_to_list_of_fragments(preprocessed_test)
+            preprocessed_train, preprocessed_val = train_test_split(
+                preprocessed_train, labels, train_size=TRAIN_SIZE, shuffle=True
+            )
 
-        # obtain 1D samples
-        if args.flatten == True:
-            X_full = flatten_samples(X_full,args.enable_tls)
-            X_train = flatten_samples(X_train,args.enable_tls)
-            X_val = flatten_samples(X_val,args.enable_tls)
-            X_test = flatten_samples(X_test,args.enable_tls)
+            splits = {'train': preprocessed_train, 'val': preprocessed_val}
+            if args.split == 'train-val-test':
+                splits['test'] = preprocessed_test
 
-        mins,maxs = static_min_max(args.flatten,time_window=time_window,max_flow_len=max_flow_len, enable_tls=args.enable_tls) 
-        # mins,maxs = find_min_max(X_full) # mins and maxs computed from the dataset
-
-        output_file = output_folder + '/' + str(time_window) + 't-' + str(max_flow_len) + 'n-' + dataset_id + '-dataset'
-        
-        if args.flatten == True:
-            norm_X_train = normalize(X_train,mins,maxs) if args.dont_normalize == False else X_train
-            norm_X_val = normalize(X_val, mins, maxs) if args.dont_normalize == False else X_val
-            norm_X_test = normalize(X_test, mins, maxs) if args.dont_normalize == False else X_test
-            norm_X_full = normalize(X_full, mins, maxs) if args.dont_normalize == False else X_full
+            for name, flows in splits.items():
+                X, y, _ = dataset_to_list_of_fragments(flows)
+                if not X:
+                    raise ValueError(f"Unable to generate a non-empty {name} split.")
+                datasets[name] = (X, y)
         else:
-            norm_X_train = normalize_and_padding(X_train,mins,maxs,max_flow_len) if args.dont_normalize == False else padding(X_train,max_flow_len)
-            norm_X_val = normalize_and_padding(X_val, mins, maxs,max_flow_len) if args.dont_normalize == False else padding(X_val,max_flow_len)
-            norm_X_test = normalize_and_padding(X_test, mins, maxs,max_flow_len) if args.dont_normalize == False else padding(X_test,max_flow_len)
-            norm_X_full = normalize_and_padding(X_full, mins, maxs,max_flow_len) if args.dont_normalize == False else padding(X_full,max_flow_len)
+            total_flows, total_samples, _, fragment_counters = count_flows(preprocessed_flows, labels)
 
-        norm_X_train_np = np.array(norm_X_train)
-        y_train_np = np.array(y_train)
-        norm_X_val_np = np.array(norm_X_val)
-        y_val_np = np.array(y_val)
-        norm_X_test_np = np.array(norm_X_test)
-        y_test_np = np.array(y_test)
+        mins, maxs = static_min_max(args.flatten, time_window=time_window,
+                                   max_flow_len=max_flow_len, enable_tls=args.enable_tls)
+        output_file = output_folder + '/' + str(time_window) + 't-' + str(max_flow_len) + 'n-' + dataset_id + '-dataset'
 
-        norm_X_full_np = np.array(norm_X_full)
-        y_full_np = np.array(y_full)
+        dataset_sizes = {}
+        packet_counts = {}
 
-        hf = h5py.File(output_file + '-full.hdf5', 'w')
-        hf.create_dataset('set_x', data=norm_X_full_np)
-        hf.create_dataset('set_y', data=y_full_np)
-        hf.close()
+        for name, (X, y) in datasets.items():
+            dataset_sizes[name] = len(X)
+            packet_counts[name] = sum(sample.shape[0] for sample in X)
 
-        hf = h5py.File(output_file + '-train.hdf5', 'w')
-        hf.create_dataset('set_x', data=norm_X_train_np)
-        hf.create_dataset('set_y', data=y_train_np)
-        hf.close()
+            if args.flatten:
+                X = flatten_samples(X, args.enable_tls)
+                if not args.dont_normalize:
+                    X = normalize(X, mins, maxs)
+            elif args.dont_normalize:
+                X = padding(X, max_flow_len)
+            else:
+                X = normalize_and_padding(X, mins, maxs, max_flow_len)
 
-        hf = h5py.File(output_file + '-val.hdf5', 'w')
-        hf.create_dataset('set_x', data=norm_X_val_np)
-        hf.create_dataset('set_y', data=y_val_np)
-        hf.close()
+            with h5py.File(output_file + '-' + name + '.hdf5', 'w') as hf:
+                hf.create_dataset('set_x', data=np.array(X))
+                hf.create_dataset('set_y', data=np.array(y))
 
-        hf = h5py.File(output_file + '-test.hdf5', 'w')
-        hf.create_dataset('set_x', data=norm_X_test_np)
-        hf.create_dataset('set_y', data=y_test_np)
-        hf.close()
+        fragment_string = ' '.join(f"({label},{counter})" for label, counter in fragment_counters.items())
+        size_string = ' '.join(f"({name},{size})" for name, size in dataset_sizes.items())
+        packet_string = ' '.join(f"({name},{count})" for name, count in packet_counts.items())
 
-        fragment_string = ''
-        for label, counter in fragment_counters.items():
-            fragment_string += "("+ label + "," + str(counter) + ") " 
-
-        [train_packets, val_packets, test_packets] = count_packets_in_dataset([norm_X_train_np, norm_X_val_np, norm_X_test_np],args.flatten)
         log_string = time.strftime("%Y-%m-%d %H:%M:%S") + " | Tot (flows,samples): (" + str(total_flows) + "," + str(total_samples) + ") | Samples: " + fragment_string + \
-                        " | Train/Val/Test sizes: (" + str(norm_X_train_np.shape[0]) + "," + str(norm_X_val_np.shape[0]) + "," + str(norm_X_test_np.shape[0]) + \
-                        ") | Packets (train,val,test):(" + str(train_packets) + "," + str(val_packets) + "," + str(test_packets) + \
-                        ") | options:" + command_options + " |\n"
+                        " | Dataset sizes: " + size_string + " | Packets: " + packet_string + \
+                        " | options:" + command_options + " |\n"
 
         print(log_string)
 
@@ -742,10 +761,8 @@ def main(argv):
             myfile.write(log_string)
 
 
-    if args.dataset_folder is None and args.preprocess_folder is None:
-        print (help_string)
-    if args.dataset_type is None and args.dataset_folder is not None:
-        print("Please specify the dataset type (DOS2017, DOS2018, DOS2020)!")
+    if (args.dataset_folder is None and args.preprocess_folder is None
+            and args.preprocess_file is None):
         print(help_string)
 
 if __name__ == "__main__":

@@ -115,12 +115,18 @@ def get_feature_list_array(time_window=10,max_flow_len=10,enable_tls=False):
     )
     return feature_list
 
-def get_feature_names(flatten,enable_tls=False):
-    if flatten == True:
-        features_names_list = get_feature_list_flatten(enable_tls).keys()
+def get_feature_names(flatten, enable_tls=False):
+    if flatten:
+        return list(get_feature_list_flatten(enable_tls=enable_tls).keys())
     else:
-        features_names_list = get_feature_list_array(enable_tls).keys()
-    return list(features_names_list)
+        return list(get_feature_list_array(enable_tls=enable_tls).keys())
+
+def filter_flow(bin_label, traffic_type):
+    if traffic_type == 'benign' and bin_label > 0:
+        return False
+    if traffic_type == 'ddos' and bin_label == 0:
+        return False
+    return True
 
 # Bag of Words encoding for categorical features
 # Build lookup tables for one-hot encodings of all categories.
@@ -282,7 +288,10 @@ def flatten_samples(X,enable_tls=False):
     for sample in X:
         new_sample = []
         f_index = 0 # feature index
-        time_feature = np.mean(np.ediff1d(sample[:,f_index],to_begin=0)) #mean of the differences between consecutive elements of an array.
+        time_feature = (
+            np.mean(np.diff(sample[:, f_index]))
+            if sample.shape[0] > 1 else 0.0
+        ) #mean of the differences between consecutive elements of an array.
         new_sample.append(time_feature)
         f_index += 1
         packet_len = np.mean(sample[:,f_index])
