@@ -17,6 +17,7 @@
 import os
 import sys
 import time
+from contextlib import closing
 import math
 import glob
 import copy
@@ -230,38 +231,38 @@ def process_pcap(pcap_file,bin_labels,mc_labels, max_flow_len,labelled_flows,max
     else:   
         tls_fields_count =  sum(len(v) for v in tls_categorical_features.values()) + 1  # +1 for record length
 
-    if parser == 'pyshark':
-        packets = pyshark.FileCapture(pcap_file)
-    else:
+    if parser != 'pyshark':
         print("Unsupported parser:", parser)
         return
 
-    for i, pkt in enumerate(packets):
-        if i % 1000 == 0:
-            print(pcap_name + " packet #", i)
-        
-        timestamp = float(pkt.sniff_timestamp)
+    with closing(pyshark.FileCapture(pcap_file)) as packets:
+        for i, pkt in enumerate(packets):
+            if i % 1000 == 0:
+                print(pcap_name + " packet #", i)
 
-        # start_time_window is used to group packets/flows captured in a time-window
-        if start_time_window == -1 or timestamp > start_time_window + time_window:
-            start_time_window = timestamp
+            timestamp = float(pkt.sniff_timestamp)
 
-        pf = parse_packet(pkt, encoding_lookup, tls_fields_count, parser)
+            # start_time_window is used to group packets/flows captured in a time-window
+            if start_time_window == -1 or timestamp > start_time_window + time_window:
+                start_time_window = timestamp
 
-        if pf is None:
-            continue
+            pf = parse_packet(pkt, encoding_lookup, tls_fields_count, parser)
 
-        if bin_labels is not None:
-            short_key = (pf.id_fwd[0], pf.id_fwd[2])
-            bin_label = bin_labels.get(short_key, 0)
-
-            if not filter_flow(bin_label, traffic_type):
+            if pf is None:
                 continue
 
-        store_packet(pf, temp_dict, start_time_window, max_flow_len)
+            if bin_labels is not None:
+                short_key = (pf.id_fwd[0], pf.id_fwd[2])
+                bin_label = bin_labels.get(short_key, 0)
 
-        if max_flows > 0 and len(temp_dict) >= max_flows:
-            break
+                if not filter_flow(bin_label, traffic_type):
+                    continue
+
+            if max_flows > 0 and len(temp_dict) >= max_flows:
+                if pf.id_fwd not in temp_dict and pf.id_bwd not in temp_dict:
+                    continue
+
+            store_packet(pf, temp_dict, start_time_window, max_flow_len)
 
     apply_labels(temp_dict, labelled_flows, bin_labels, mc_labels, traffic_label, traffic_type)
     print('Completed file {} in {} seconds.'.format(pcap_name, time.time() - start_time))
@@ -276,7 +277,7 @@ def process_live_traffic(cap, bin_labels,mc_labels, max_flow_len, tls_features =
     traffic_label = BINARY_CLASSES[1]  
 
     start_time_window = start_time
-    time_window = start_time_window + time_window
+    end_time_window = start_time_window + time_window
 
     # Precompute one-hot encodings for categorical features
     protocol_lookup = precompute_encodings(categorical_features)
@@ -295,18 +296,36 @@ def process_live_traffic(cap, bin_labels,mc_labels, max_flow_len, tls_features =
 
     if isinstance(cap, pyshark.LiveCapture) == True:
         for pkt in cap.sniff_continuously():
-            if time.time() >= time_window:
+            if time.time() >= end_time_window:
                 break
             pf = parse_packet(pkt,encoding_lookup,tls_fields_count,parser)
             temp_dict = store_packet(pf, temp_dict, start_time_window, max_flow_len)
-    elif isinstance(cap, pyshark.FileCapture) == True:
-        while time.time() < time_window:
+    elif isinstance(cap, pyshark.FileCapture):
+        start_time_window = None
+
+        while True:
             try:
-                pkt = cap.next()
-                pf = parse_packet(pkt,encoding_lookup,tls_fields_count,parser)
-                temp_dict = store_packet(pf,temp_dict,start_time_window,max_flow_len)
-            except:
+                if getattr(cap, '_pending_packet', None) is not None:
+                    pkt = cap._pending_packet
+                    cap._pending_packet = None
+                else:
+                    pkt = cap.next()
+            except StopIteration:
                 break
+
+            timestamp = float(pkt.sniff_timestamp)
+
+            if start_time_window is None:
+                start_time_window = timestamp
+
+            if timestamp > start_time_window + time_window:
+                cap._pending_packet = pkt
+                break
+
+            pf = parse_packet(pkt, encoding_lookup, tls_fields_count, parser)
+            temp_dict = store_packet(
+                pf, temp_dict, start_time_window, max_flow_len
+            )
 
     apply_labels(temp_dict,labelled_flows, bin_labels, mc_labels, traffic_label, traffic_type)
     return labelled_flows
@@ -522,11 +541,11 @@ def main(argv):
     parser.add_argument('-s', '--samples', default=float('inf'), type=int,
                         help='Number of training samples in the reduced output')
     parser.add_argument('-m', '--max_flows', default=0, type=int,
-                        help='Max number of flows to extract from the pcap files')
+                        help='Keep the first N matching bidirectional flows per PCAP and read the entire file (0 = unlimited)')
 
     
 
-    parser.add_argument('-w', '--time_window', type=float, default=TIME_WINDOW,
+    parser.add_argument('-w', '--time_window', type=int, default=TIME_WINDOW,
                         help='Length of the time window')
 
     parser.add_argument('--dont_normalize', help='Normalize the dataset', action='store_true')

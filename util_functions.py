@@ -186,19 +186,27 @@ def bits_to_hex(bits):
     # Convert integer to hex
     return value
 
-def load_dataset(path,channels=False):
-    filename = glob.glob(path)[0]
-    dataset = h5py.File(filename, "r")
-    set_x_orig = np.array(dataset["set_x"][:])  # features-
-    set_y_orig = np.array(dataset["set_y"][:])  # labels
+def load_dataset(path, channels=False):
+    files = glob.glob(path)
 
-    if channels == True:
-        X_train = np.reshape(set_x_orig, (set_x_orig.shape[0], set_x_orig.shape[1], set_x_orig.shape[2], 1))
-    else:
-        X_train = set_x_orig
-    Y_train = set_y_orig#.reshape((1, set_y_orig.shape[0]))
+    if not files:
+        raise FileNotFoundError(f"No dataset found matching: {path}")
 
-    return X_train, Y_train
+    if len(files) > 1:
+        raise ValueError(
+            f"Multiple datasets found matching: {path}\n"
+            + "\n".join(sorted(files))
+        )
+
+    with h5py.File(files[0], "r") as dataset:
+        set_x = dataset["set_x"][:]
+        set_y = dataset["set_y"][:]
+
+    if channels:
+        set_x = np.expand_dims(set_x, axis=-1)
+
+    return set_x, set_y
+
 
 def scale_linear_bycolumn(rawpoints, mins,maxs,high=1.0, low=0.0):
     rng = maxs - mins

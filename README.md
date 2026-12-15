@@ -12,17 +12,28 @@ The [example NIDS notebook](./NIDS.ipynb) demonstrates training and evaluating c
 
 ## Contents
 
-- [Installation](#installation)
-- [Quick start](#quick-start)
-- [Traffic feature representations](#traffic-feature-representations)
-- [Supported datasets and labelling](#supported-datasets-and-labelling)
-- [Traffic preprocessing](#traffic-preprocessing)
-- [Output formats](#output-formats)
-- [Example NIDS notebook](#example-nids-notebook)
-- [Limitations and reproducibility](#limitations-and-reproducibility)
-- [Citation](#citation)
-- [License](#license)
-- [Appendix: traffic flow features](#appendix-traffic-flow-features)
+- [LUCX: LUCID network traffic parser eXtended](#lucx-lucid-network-traffic-parser-extended)
+	- [Contents](#contents)
+	- [Installation](#installation)
+		- [Core dependencies](#core-dependencies)
+		- [Optional NIDS notebook dependencies](#optional-nids-notebook-dependencies)
+	- [Quick start](#quick-start)
+	- [Traffic feature representations](#traffic-feature-representations)
+		- [Packet-level features](#packet-level-features)
+		- [Statistical features](#statistical-features)
+	- [Supported datasets and labelling](#supported-datasets-and-labelling)
+	- [Traffic preprocessing](#traffic-preprocessing)
+		- [First step: PCAP to intermediate data](#first-step-pcap-to-intermediate-data)
+		- [Second step: intermediate data to HDF5](#second-step-intermediate-data-to-hdf5)
+			- [Dataset splitting](#dataset-splitting)
+		- [Command-line options](#command-line-options)
+		- [TLS-specific features](#tls-specific-features)
+	- [Output formats](#output-formats)
+	- [Example NIDS notebook](#example-nids-notebook)
+	- [Limitations and reproducibility](#limitations-and-reproducibility)
+	- [Citation](#citation)
+	- [License](#license)
+	- [Appendix: traffic flow features](#appendix-traffic-flow-features)
 
 ## Installation
 
@@ -205,9 +216,9 @@ The full dataset contains all retained samples before balancing and partitioning
 | `-d`, `--dataset_folder` | Directory containing PCAP files | — |
 | `-t`, `--dataset_type` | Dataset mapping: DOS2017, DOS2018 or DOS2019; required with `--dataset_folder` | — |
 | `-f`, `--traffic_type` | Traffic to retain: all, benign or ddos | all |
-| `-m`, `--max_flows` | Maximum distinct retained flows per PCAP; stops capture processing when reached | 0 (unlimited) |
+| `-m`, `--max_flows` | Keep the first N matching bidirectional flows per PCAP. | 0 (unlimited) |
 | `-n`, `--packets_per_flow` | Maximum packets per sub-flow; positive integer | 10 |
-| `-w`, `--time_window` | Time window in seconds; finite and positive | 10 |
+| `-w`, `--time_window` | Time window in seconds; positive integer | 10 |
 | `-o`, `--output_folder` | Existing output directory | Input directory |
 | `-p`, `--preprocess_folder` | Directory containing intermediate files | — |
 | `--preprocess_file` | One or more intermediate file paths | — |
